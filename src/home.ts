@@ -35,6 +35,12 @@ export type Config = {
    * 短い間に何度も閉じられたら（10 分で 3 回）、人が止めたいとみなして開き直すのをやめて知らせる
    */
   keepOpen?: string[] | string;
+  /**
+   * 育った窓の開き直し。所属の描画プロセスのうち一番大きいものが aboveMB を超えたら、その窓を閉じて開き直す
+   * （人が触っている窓は見送り、回数を状態に出す）。aboveMB は数（全所属）か { "所属": MB, "*": MB }。書かなければ開き直さない。
+   * checkMinutes: 測る間（既定 10 分）。holdPatrolSeconds: 開き直した直後に巡回を待たせる間（既定 60 秒）
+   */
+  recycle?: { aboveMB?: number | Record<string, number>; checkMinutes?: number; holdPatrolSeconds?: number };
   /** keepOpen の窓を開き直すとき最小化するか（既定 true。閉じた人の邪魔をしないため。最小化でも見張りは止まらない） */
   keepOpenMinimized?: boolean;
   /** 所属ごとの送る口（{ "所属": {...}, "*": {...} }）。書いていない所属では送れない */
