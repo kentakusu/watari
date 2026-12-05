@@ -1,5 +1,5 @@
 // 所属ごとの Chrome を、専用プロファイルとパイプで起こす。
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Cdp } from './cdp.ts';
@@ -44,6 +44,28 @@ export function chromesOnProfile(profileDir: string): ChromeProc[] {
     rows = r.stdout.split('\n').filter(Boolean).map((l) => { const m = l.trim().match(/^(\d+)\s+(.*)$/); return { pid: Number(m?.[1]), commandLine: m?.[2] ?? '' }; });
   }
   return rows.filter((x) => norm(x.commandLine.replaceAll('"', '')).includes(want));
+}
+
+/**
+ * プロセスそれぞれの大きさ（MB）。Windows は作業セット（タスクマネージャーと同じ）、ほかは RSS。
+ * 見つからないプロセス（もう終わった）は入らない。
+ */
+export async function processMemoryMB(pids: number[]): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  const ids = pids.filter((p) => Number.isInteger(p) && p > 0);
+  if (!ids.length) return out;
+  const run = (cmd: string, args: string[]) => new Promise<string>((res, rej) =>
+    execFile(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }, (e, stdout) => (e && !stdout ? rej(e) : res(stdout))));
+  if (process.platform === 'win32') {
+    const txt = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `Get-Process -Id ${ids.join(',')} -ErrorAction SilentlyContinue | Select-Object Id,WorkingSet64 | ConvertTo-Json -Compress`]);
+    const parsed = txt.trim() ? JSON.parse(txt) : [];
+    for (const x of Array.isArray(parsed) ? parsed : [parsed]) out.set(Number(x.Id), Math.round(Number(x.WorkingSet64) / 1048576));
+  } else {
+    const txt = await run('ps', ['-o', 'pid=,rss=', '-p', ids.join(',')]);
+    for (const l of txt.split('\n')) { const m = l.trim().match(/^(\d+)\s+(\d+)$/); if (m) out.set(Number(m[1]), Math.round(Number(m[2]) / 1024)); }
+  }
+  return out;
 }
 
 /** Chrome の本体（子のプロセスでないもの）か。 */

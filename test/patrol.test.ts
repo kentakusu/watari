@@ -147,3 +147,23 @@ test('未読の印が無くて見送った部屋は、しばらく見直さな�
   await p2.run();
   assert.equal(looks, 1);
 });
+
+test('始めてよい（ready）まで巡回しない。よくなったら開く（窓を開き直した直後に一覧を探して失敗しないため）', async () => {
+  let ready = false;
+  const opened: string[] = [];
+  const p = new Patrol({ rows: '.row', key: '@data-id', settleMs: 1000 }, {
+    ready: () => ready,
+    behind: () => [{ stream: 'a', latest: 5, have: 3 }], important: () => true,
+    rowState: async () => ({ present: true, unread: true }),
+    open: async (s) => { opened.push(s); },
+    selectedStream: async () => null, caughtUp: () => opened.length > 0, log: () => {},
+    sleep: async () => {},
+  });
+  patrols.push(p);
+  await p.run();
+  assert.deepEqual(opened, []);
+  assert.equal(p.stats().runs, 0, '待っている間は回った数にも失敗にも数えない');
+  ready = true;
+  await p.run();
+  assert.deepEqual(opened, ['a']);
+});
