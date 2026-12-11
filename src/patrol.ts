@@ -33,6 +33,8 @@ export type PatrolSpec = {
 export type RowState = { present: boolean; selected?: boolean; unread?: boolean };
 
 export type PatrolDeps = {
+  /** 巡回を始めてよいか（false の間は候補を出さない。窓を開き直した直後など） */
+  ready?(): boolean;
   /** 最新の番号まで台帳が追いついていない部屋 */
   behind(): Array<{ stream: string; latest: number; have?: number }>;
   /** 大事な部屋か（未読の印が無くても開く・短い間で開き直す） */
@@ -99,6 +101,7 @@ export class Patrol {
 
   /** 開く候補（間を空けている部屋・しばらく見送る部屋を除く）。大事な部屋・突かれた部屋を先に */
   #due(): Array<{ stream: string; latest?: number; important: boolean; forced: boolean }> {
+    if (this.#d.ready && !this.#d.ready()) return [];
     const t = this.#now();
     const out = new Map<string, { stream: string; latest?: number; important: boolean; forced: boolean }>();
     for (const b of this.#d.behind()) out.set(b.stream, { stream: b.stream, latest: b.latest, important: this.#d.important(b.stream), forced: false });

@@ -10,10 +10,15 @@ import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import module from 'node:module';
 import { Affiliation, type Extension } from './watari.ts';
+import { Recycler } from './recycle.ts';
 import { configuredNotifier } from './notify.ts';
 import { ensureToken, restrictHome, perAffiliation, keepOpenList, readConfig, readDaemonInfo, readDisplay, readExtensions, readWindows, writeDaemonInfo, writeDisplay, writeExtensions, writeWindows, type Display, type ExtensionRecord, type WindowRecord } from './home.ts';
 
-export type DaemonOptions = { home: string; port?: number; headless?: boolean; missingGraceMs?: number; notifyOverride?: (session: string, text: string) => Promise<void> };
+export type DaemonOptions = {
+  home: string; port?: number; headless?: boolean; missingGraceMs?: number; notifyOverride?: (session: string, text: string) => Promise<void>;
+  /** 試験用: 開き直してから「後」の大きさを測るまでの間（既定 60 秒） */
+  recycleSettleMs?: number;
+};
 
 const now = () => new Date().toISOString();
 
@@ -192,6 +197,40 @@ export async function startDaemon(opts: DaemonOptions) {
     }
   }
 
+  // ---- 育った窓の開き直し（config.json の recycle） ----
+  // 所属ごとに 1 つ（Chrome を起こし直しても数を引き継ぐ）。測るのは心拍のついで（checkMinutes ごと）
+  const recyclers = new Map<string, Recycler>();
+  function recyclerOf(name: string): Recycler {
+    let r = recyclers.get(name);
+    if (r) return r;
+    const live = () => { const a = affiliations.get(name); return a?.running ? a : undefined; };
+    r = new Recycler({
+      aboveMB: () => perAffiliation(readConfig(home).recycle?.aboveMB, name),
+      renderersMB: async () => (await live()?.renderersMB()) ?? [],
+      windows: () => [...(live()?.windows.values() ?? [])].map((w) => ({ session: w.session, touching: w.touching, heapMB: () => w.heapMB() })),
+      reopen: async (session) => {
+        const a = live();
+        if (!a) throw new Error(`所属 ${name} の Chrome は動いていません`);
+        const cfg = readConfig(home);
+        const w = await a.reopenWindow(session, { holdPatrolMs: (cfg.recycle?.holdPatrolSeconds ?? 60) * 1000 });
+        // 窓のある Chrome では、人の邪魔をしないよう最小化で開き直す（keepOpen と同じ決まり）
+        if (displayOf(a) === 'visible' && cfg.keepOpenMinimized !== false) await w.minimize();
+        saveWindows();
+      },
+      log: (rec) => affiliations.get(name)?.log(rec),
+      settleMs: opts.recycleSettleMs,
+    });
+    recyclers.set(name, r);
+    return r;
+  }
+  let lastRecycleCheck = Date.now();
+  const recycleTick = () => {
+    const minutes = readConfig(home).recycle?.checkMinutes ?? 10;
+    if (Date.now() - lastRecycleCheck < minutes * 60_000) return;
+    lastRecycleCheck = Date.now();
+    for (const a of affiliations.values()) if (a.running) void recyclerOf(a.name).check();
+  };
+
   // ---- 見せ方の切り替え（裏で動かす ⇔ 窓を出す） ----
   // 画面の有る無しは Chrome を起こすときにしか決められないので、その所属の Chrome を起こし直す。
   // 開いていた窓は覚えておいて開き直す（ログインはプロファイルに残る）。渡が自分で止めるので、閉じた知らせ・開き直しは動かない。
@@ -308,6 +347,8 @@ export async function startDaemon(opts: DaemonOptions) {
           loadFailed: w.loadFailed,
           patrol: w.patrolStats(),
         })),
+        // 育った窓の開き直し（設定が無ければ出さない）。見送り（人が触っていた）が続くと skippingSince が残る
+        recycle: perAffiliation(readConfig(home).recycle?.aboveMB, a.name) !== undefined ? recyclerOf(a.name).stats() : undefined,
       })),
     }),
     'window.open': async (p) => {
@@ -517,6 +558,7 @@ export async function startDaemon(opts: DaemonOptions) {
     writeDaemonInfo(home, { pid: process.pid, port, startedAt, heartbeatAt: now() });
     saveWindows(); // URL は窓の中で変わるので、ときどき書き残す
     if (Date.now() - lastPrune > 3600_000) prune();
+    recycleTick();
   };
   await restoreWindows();
   beat();
@@ -537,7 +579,11 @@ export async function startDaemon(opts: DaemonOptions) {
   }
 
   // affiliation: 試験と試しのために、動いている所属を外から見る口（口〔RPC〕には出さない）
-  return { port, stop, methods, affiliation: (name: string) => affiliations.get(name) };
+  return {
+    port, stop, methods, affiliation: (name: string) => affiliations.get(name),
+    // 試験用: checkMinutes を待たずに、その所属の開き直しを 1 回測る
+    recycleCheck: (name: string) => recyclerOf(name).check(),
+  };
 }
 
 // node src/daemon.ts [--home <dir>] で起動

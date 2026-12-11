@@ -93,7 +93,7 @@ before(async () => {
   });
   await new Promise<void>((r) => site.listen(0, '127.0.0.1', () => r()));
   siteUrl = `http://127.0.0.1:${(site.address() as any).port}/`;
-  daemon = await startDaemon({ home, headless: true, missingGraceMs: 300, notifyOverride: async (session, text) => { notes.push({ session, text }); if (slowNotifyMs) await new Promise((r) => setTimeout(r, slowNotifyMs)); } });
+  daemon = await startDaemon({ home, headless: true, missingGraceMs: 300, recycleSettleMs: 1000, notifyOverride: async (session, text) => { notes.push({ session, text }); if (slowNotifyMs) await new Promise((r) => setTimeout(r, slowNotifyMs)); } });
   mcp = await connect(['--session', 'test/mcp']);
 });
 
@@ -655,6 +655,57 @@ test('見せ方: keepOpen の窓の閉じるボタンで「裏で動かす」に
 
   writeFileSync(cfgPath, JSON.stringify(cfg));
   await daemon.methods['affiliation.stop']({ name: 'disp' });
+});
+
+test('育った窓の開き直し: 人が触っていれば見送って数え、触っていなければ閉じて開き直す（閉じた知らせも keepOpen も動かさない）。効かなければ繰り返さない', async () => {
+  const cfgPath = join(home, 'config.json');
+  const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  // 1MB なら必ず超える（本物の Chrome の描画プロセスの大きさを測る）。keepOpen にも入れて、二重に開かないことを見る
+  writeFileSync(cfgPath, JSON.stringify({ ...cfg, keepOpen: ['rc/one'], recycle: { aboveMB: { rc: 1 }, holdPatrolSeconds: 30 } }));
+  try {
+    await daemon.methods['window.open']({ session: 'rc/one', url: siteUrl, label: '開き直す窓' });
+    const a = daemon.affiliation('rc')!;
+    const first = a.windows.get('rc/one')!;
+    await waitFor(() => !!first.url, 10000, '窓が読み込まれる');
+    const before = notes.length;
+    const statusOf = async () => (await daemon.methods.status({})).affiliations.find((x: any) => x.name === 'rc');
+
+    first.setTouching(true);
+    await daemon.recycleCheck('rc');
+    let r = (await statusOf()).recycle;
+    assert.equal(r.skippedTouching, 1);
+    assert.ok(r.skippingSince);
+    assert.equal(r.recycled, 0);
+    assert.ok(r.maxRendererMB > 1, `描画プロセスの大きさが測れている: ${r.maxRendererMB}`);
+    assert.equal(a.windows.get('rc/one'), first, '触っている窓は開き直さない');
+
+    first.setTouching(false);
+    await daemon.recycleCheck('rc');
+    const second = a.windows.get('rc/one')!;
+    assert.ok(second && second !== first && second.targetId !== first.targetId, '新しい窓に入れ替わる');
+    assert.equal(second.label, '開き直す窓');
+    assert.equal(second.url, first.url);
+    assert.ok(second.patrolHoldUntil > Date.now(), '開き直した直後は巡回を待たせる');
+    r = (await statusOf()).recycle;
+    assert.equal(r.recycled, 1);
+    assert.equal(r.skippingSince, undefined);
+    assert.equal(r.last.session, 'rc/one');
+    assert.ok(r.last.beforeMB > 1 && r.last.afterMB > 0);
+    assert.ok(r.ineffective, '1MB は下回らないので、効かなかったと出す');
+    await daemon.recycleCheck('rc');
+    assert.equal(a.windows.get('rc/one'), second, '効かなかったら繰り返さない');
+
+    await new Promise((res) => setTimeout(res, 3000)); // keepOpen の開き直し（2 秒後）が動くなら、ここまでに動く
+    assert.equal(a.windows.size, 1);
+    assert.deepEqual(notes.slice(before).filter((n) => /rc\/one/.test(n.text)), [], '閉じた知らせを出さない');
+    const log = readFileSync(join(home, 'log', 'rc.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(log.filter((l) => l.type === 'window-reopened').map((l) => l.why), ['recycle']);
+    assert.ok(log.some((l) => l.type === 'window-recycle-skipped'));
+    assert.ok(log.some((l) => l.type === 'window-recycled'));
+  } finally {
+    writeFileSync(cfgPath, JSON.stringify(cfg));
+    await daemon.methods['affiliation.stop']({ name: 'rc' }).catch(() => {});
+  }
 });
 
 test('台帳に無い発言を読もうとすると、黙らずに失敗を返す', async () => {

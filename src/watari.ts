@@ -1,7 +1,7 @@
 // 渡の芯: 所属ごとの Chrome・セッションごとの窓・拡張。
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { launchChrome, type Browser } from './chrome.ts';
+import { launchChrome, processMemoryMB, type Browser } from './chrome.ts';
 import { BINDING, WORLD, pageScript, reconfigureExpression, siteMatches, type InjectConfig, type WatchDecl } from './inject.ts';
 import { openState, type ExtensionState } from './state.ts';
 import { Ledger, type LedgerItemInput, type PutResult } from './ledger.ts';
@@ -244,6 +244,8 @@ export class Affiliation {
       for (const [s, w] of this.windows) if (w.targetId === p.targetId) {
         this.windows.delete(s);
         w.stopBackground();
+        // 渡が開き直すために閉じた窓は、閉じられた知らせも keepOpen の開き直しも動かさない
+        if (this.#reopening.has(s)) { this.log({ type: 'window-closed', session: s, by: 'recycle' }); continue; }
         this.log({ type: 'window-closed', session: s });
         this.onWindowsChanged?.();
         this.onWindowClosed?.({ session: s, url: w.url, label: w.label });
@@ -311,14 +313,46 @@ export class Affiliation {
     win?.dispatchCapture(full);
   }
 
-  async openWindow(session: string, url: string, label = session): Promise<SessionWindow> {
+  async openWindow(session: string, url: string, label = session, opt: { holdPatrolMs?: number } = {}): Promise<SessionWindow> {
     if (!this.browser) throw new Error('先に start() を呼んでください');
     const existing = this.windows.get(session);
     if (existing) { await existing.navigate(url); return existing; }
     const w = new SessionWindow(this, session, label);
+    if (opt.holdPatrolMs) w.patrolHoldUntil = Date.now() + opt.holdPatrolMs;
     await w.open(url);
     this.windows.set(session, w);
     return w;
+  }
+
+  #reopening = new Set<string>();
+  /**
+   * 窓を閉じて、同じ URL・名札で開き直す（描画プロセスを入れ替えて小さくするため。ログインはプロファイルに残る）。
+   * 閉じられた知らせ・keepOpen の開き直しは動かさない。開き直した直後は、ページが描かれるまで巡回を待たせる。
+   */
+  async reopenWindow(session: string, opt: { holdPatrolMs?: number } = {}): Promise<SessionWindow> {
+    const w = this.windows.get(session);
+    if (!w) throw new NotFound(`窓がありません: ${session}`);
+    const { url, label } = w;
+    if (!url) throw new Error(`窓 ${session} の URL が分からないので開き直せません`);
+    this.#reopening.add(session);
+    try {
+      await w.close();
+      const until = Date.now() + 10_000;
+      while (this.windows.get(session) === w && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+      if (this.windows.get(session) === w) throw new Error(`窓 ${session} が閉じきりません`);
+    } finally { this.#reopening.delete(session); }
+    const reopened = await this.openWindow(session, url, label, { holdPatrolMs: opt.holdPatrolMs ?? 60_000 });
+    this.log({ type: 'window-reopened', session, why: 'recycle' });
+    this.onWindowsChanged?.();
+    return reopened;
+  }
+
+  /** この所属の Chrome の描画プロセスそれぞれの大きさ（MB） */
+  async renderersMB(): Promise<number[]> {
+    if (!this.browser) return [];
+    const { processInfo } = await this.browser.cdp.send('SystemInfo.getProcessInfo');
+    const pids = (processInfo as Array<{ type: string; id: number }>).filter((p) => p.type === 'renderer').map((p) => p.id);
+    return [...(await processMemoryMB(pids)).values()];
   }
 
   #triggerConfig: () => TriggerConfig | undefined;
@@ -445,6 +479,8 @@ export class SessionWindow {
   /** 拡張が「取りこぼしたかもしれない」と言った数の合計と、最後の言葉 */
   gaps = 0;
   lastReport = '';
+  /** この時刻（ms）までは巡回を始めない（開き直した直後、ページが描かれる前に一覧を探して失敗しないため） */
+  patrolHoldUntil = 0;
 
   constructor(aff: Affiliation, session: string, label: string) {
     this.#aff = aff;
@@ -682,6 +718,12 @@ export class SessionWindow {
 
   async close(): Promise<void> {
     await this.cdp.send('Target.closeTarget', { targetId: this.targetId });
+  }
+
+  /** ページの JS のヒープの大きさ（MB）。描画プロセスがどの窓かを見当づけるのに使う */
+  async heapMB(): Promise<number> {
+    const { totalSize } = await this.cdp.send('Runtime.getHeapUsage', {}, this.#sid);
+    return Math.round(Number(totalSize) / 1048576);
   }
 
   /** 人が「今触ってる」を押したのと同じ。トレイと試験から使う。 */
@@ -975,6 +1017,7 @@ export class SessionWindow {
       const spec = ext.patrol;
       const aff = this.#aff;
       p = new Patrol(spec, {
+        ready: () => Date.now() >= this.patrolHoldUntil,
         behind: () => aff.ledger().behind(),
         important: (s) => { const c = aff.triggerConfigNow(); return !!(c?.selfStreams?.includes(s) || c?.namedStreams?.includes(s)); },
         rowState: (s) => this.#findRow(spec, s),
