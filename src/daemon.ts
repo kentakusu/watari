@@ -2,7 +2,7 @@
 // 口には合言葉（WATARI_HOME/token）が要る。合言葉なしで通るのは生死の確認（/health）だけ。
 import { createServer, type IncomingMessage } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { searchCaptures, pruneCaptures, listCaptureAffiliations } from './capture.ts';
 import { Ledger } from './ledger.ts';
 import type { TriggerConfig } from './triggers.ts';
@@ -18,6 +18,10 @@ export type DaemonOptions = {
   home: string; port?: number; headless?: boolean; missingGraceMs?: number; notifyOverride?: (session: string, text: string) => Promise<void>;
   /** 試験用: 開き直してから「後」の大きさを測るまでの間（既定 60 秒） */
   recycleSettleMs?: number;
+  /** 試験用: 起動のときに窓を開けなかったら、やり直すまでの間（既定 5 秒・15 秒） */
+  restoreRetryMs?: number[];
+  /** 試験用: 起動のときに窓を開く直前に呼ぶ（投げると、その回は開けなかったことになる） */
+  beforeRestoreOpen?: (session: string, attempt: number) => void | Promise<void>;
 };
 
 const now = () => new Date().toISOString();
@@ -298,19 +302,72 @@ export async function startDaemon(opts: DaemonOptions) {
    * 止めている最中・人が所属を止めたときの扱いは呼ぶ側で決める。
    */
   function saveWindows(dropAffiliation?: string) {
+    if (dropAffiliation) for (const s of unrestored.keys()) if (s.split('/')[0] === dropAffiliation) unrestored.delete(s);
     const live = new Set([...affiliations.values()].filter((a) => a.running).map((a) => a.name));
     const kept = readWindows(home).filter((r) => { const af = r.session.split('/')[0]; return !live.has(af) && af !== dropAffiliation; });
     const now: WindowRecord[] = [...affiliations.values()].filter((a) => a.running).flatMap((a) => [...a.windows.values()].map((w) => ({ session: w.session, url: w.url || '', label: w.label })));
-    writeWindows(home, [...kept, ...now.filter((r) => r.url)]);
+    const open = new Set(now.map((r) => r.session));
+    for (const s of open) unrestored.delete(s); // あとから開いた窓は、もう「開けなかった窓」ではない
+    // 起動のときに開けなかった窓は、所属が動いていても控えから落とさない（落とすと次の起動でも開かない）
+    const pending = [...unrestored.values()].filter((r) => !kept.some((k) => k.session === r.session));
+    writeWindows(home, [...kept, ...now.filter((r) => r.url), ...pending]);
   }
 
-  const restoreErrors: Array<{ session: string; error: string }> = [];
+  // 起動のときに開けなかった窓（開ければ消える）。status の restoreErrors はここから出す
+  const unrestored = new Map<string, WindowRecord & { error: string; attempts: number; at: string }>();
+  const restoreRetryMs = opts.restoreRetryMs ?? [5000, 15000];
+
+  // 所属の Chrome が動いていなくても知らせられるように、拡張の通知先を置き場から引く
+  async function notifyTargetsOf(name: string): Promise<string[]> {
+    const a = affiliations.get(name);
+    if (a) return a.notifyTargets();
+    const out: string[] = [];
+    for (const r of readExtensions(home).filter((r) => r.affiliation === name)) {
+      try { const t = (await loadExtension(r.path)).notifyTo; if (t) out.push(t); } catch {}
+    }
+    return [...new Set(out)];
+  }
+  function logTo(name: string, rec: object) {
+    const a = affiliations.get(name);
+    if (a) { a.log(rec); return; }
+    try { mkdirSync(join(home, 'log'), { recursive: true }); appendFileSync(join(home, 'log', `${name}.jsonl`), JSON.stringify({ at: now(), affiliation: name, ...rec }) + '\n'); }
+    catch (e: any) { process.stderr.write(`渡: 記録を書けませんでした（${e?.code ?? e}）\n`); }
+  }
+
+  /**
+   * 前に開いていた窓を開き直す。開けなかったら（Chrome が起動の途中で閉じた等）間をおいてやり直し、
+   * それでも駄目なら restoreErrors に残し、拡張の通知先に知らせ、控え（windows.json）からは落とさない。
+   */
   async function restoreWindows() {
     for (const r of readWindows(home)) {
-      try {
-        const { affiliation, session } = splitSession(r.session);
-        await (await aff(affiliation)).openWindow(session, r.url, r.label);
-      } catch (e: any) { restoreErrors.push({ session: r.session, error: e?.message ?? String(e) }); }
+      let lastError = '';
+      for (let attempt = 0; attempt <= restoreRetryMs.length; attempt++) {
+        if (attempt > 0) await new Promise((res) => setTimeout(res, restoreRetryMs[attempt - 1]));
+        if (stopping) return;
+        try {
+          const { affiliation, session } = splitSession(r.session);
+          await opts.beforeRestoreOpen?.(session, attempt);
+          await (await aff(affiliation)).openWindow(session, r.url, r.label);
+          unrestored.delete(r.session);
+          if (attempt > 0) logTo(affiliation, { type: 'window-restored', session: r.session, attempts: attempt + 1, after: lastError });
+          lastError = '';
+          break;
+        } catch (e: any) {
+          lastError = e?.message ?? String(e);
+          const af = r.session.split('/')[0];
+          if (/^[^/\\\s.]+$/.test(af)) logTo(af, { type: 'window-restore-failed', session: r.session, attempt: attempt + 1, error: lastError });
+          unrestored.set(r.session, { session: r.session, url: r.url, label: r.label, error: lastError, attempts: attempt + 1, at: now() });
+        }
+      }
+      if (!lastError) continue;
+      const af = r.session.split('/')[0];
+      const text = `【渡】起動のときに窓 ${r.session} を開けませんでした（${restoreRetryMs.length + 1} 回 試した）: ${lastError}。open_window で開き直すか、渡の常駐を起こし直してください（控えには残しています）。`;
+      const targets = /^[^/\\\s.]+$/.test(af) ? await notifyTargetsOf(af) : [];
+      if (!targets.length) { process.stderr.write(text + '\n'); if (/^[^/\\\s.]+$/.test(af)) logTo(af, { type: 'lost-not-notified', text }); }
+      for (const t of targets) {
+        try { await notifier(t, text); logTo(af, { type: 'lost-notified', to: t, text }); }
+        catch (e: any) { logTo(af, { type: 'lost-notify-failed', to: t, error: String(e?.message ?? e) }); }
+      }
     }
   }
 
@@ -322,7 +379,9 @@ export async function startDaemon(opts: DaemonOptions) {
   const methods: Record<string, (p: any) => Promise<any>> = {
     status: async () => ({
       pid: process.pid, startedAt, port, homeAccess,
-      loadErrors, restoreErrors,
+      loadErrors,
+      // 起動のときに開けず、まだ開いていない窓（あとから開けば消える）
+      restoreErrors: [...unrestored.values()].map((r) => ({ session: r.session, error: r.error, attempts: r.attempts, at: r.at })),
       affiliations: [...affiliations.values()].map((a) => ({
         name: a.name, running: a.running, startedAt: a.startedAt, display: displayOf(a),
         extensions: a.extensions.map((e) => e.name),

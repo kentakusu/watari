@@ -726,6 +726,47 @@ test('常駐を起こし直すと、開いていた窓が開き直される', as
   assert.equal(JSON.parse(textOf(await call(mcp, 'window_info'))).title, '見えている分しか描かない一覧');
 });
 
+test('起動のときに窓を開けなかったら、やり直す。それでも駄目なら知らせ、控えに残し、開いたら消える', async () => {
+  const notify = async (session: string, text: string) => { notes.push({ session, text }); };
+  const logOf = () => readFileSync(join(home, 'log', 'test.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  // 1 回目だけ開けない → やり直しで開く
+  await daemon.stop();
+  let logStart = logOf().length;
+  daemon = await startDaemon({ home, headless: true, missingGraceMs: 300, notifyOverride: notify, restoreRetryMs: [200],
+    beforeRestoreOpen: (session, attempt) => { if (session === 'test/mcp' && attempt === 0) throw new Error('Chrome を起こせませんでした: Chrome が閉じました（Browser.getVersion）'); } });
+  let s = JSON.parse(textOf(await call(mcp, 'watari_status')));
+  assert.deepEqual(s.restoreErrors, []);
+  assert.deepEqual(s.affiliations.find((x: any) => x.name === 'test')?.windows.map((w: any) => w.session), ['test/mcp']);
+  let log = logOf().slice(logStart);
+  assert.deepEqual(log.filter((l) => l.type === 'window-restore-failed').map((l) => l.attempt), [1]);
+  assert.deepEqual(log.filter((l) => l.type === 'window-restored').map((l) => l.attempts), [2]);
+
+  // 何度やっても開けない → restoreErrors に出る・知らせる・控えから落とさない
+  await daemon.stop();
+  logStart = logOf().length;
+  const before = notes.length;
+  daemon = await startDaemon({ home, headless: true, missingGraceMs: 300, notifyOverride: notify, restoreRetryMs: [100, 100],
+    beforeRestoreOpen: (session) => { if (session === 'test/mcp') throw new Error('Chrome が閉じました（試験）'); } });
+  s = JSON.parse(textOf(await call(mcp, 'watari_status')));
+  assert.deepEqual(s.restoreErrors.map((e: any) => [e.session, e.attempts, e.error]), [['test/mcp', 3, 'Chrome が閉じました（試験）']]);
+  log = logOf().slice(logStart);
+  assert.equal(log.filter((l) => l.type === 'window-restore-failed').length, 3);
+  // 知らせ先があれば知らせ、無ければ「知らせられなかった」を記録に残す（黙って捨てない）
+  const told = log.filter((l) => (l.type === 'lost-notified' || l.type === 'lost-not-notified') && /起動のときに窓 test\/mcp を開けませんでした（3 回 試した）/.test(l.text));
+  assert.equal(told.length >= 1, true, JSON.stringify(log.map((l) => l.type)));
+  if (told.some((l) => l.type === 'lost-notified')) assert.ok(notes.slice(before).some((n) => n.text.includes('起動のときに窓 test/mcp を開けませんでした')));
+  // 心拍（窓の書き残し）が走っても、開けなかった窓は控えに残る
+  await daemon.methods['window.open']({ session: 'test/other', url: siteUrl, label: '別の窓' });
+  const saved = JSON.parse(readFileSync(join(home, 'windows.json'), 'utf8')).map((r: any) => r.session);
+  assert.ok(saved.includes('test/mcp'), saved.join(','));
+
+  // 開けば restoreErrors から消える
+  await daemon.methods['window.open']({ session: 'test/mcp', url: siteUrl, label: '試験の窓' });
+  s = JSON.parse(textOf(await call(mcp, 'watari_status')));
+  assert.deepEqual(s.restoreErrors, []);
+  await daemon.methods['window.close']({ session: 'test/other' });
+});
+
 test('人が所属を止めたら、その窓は次から開き直さない', async () => {
   await daemon.methods['affiliation.stop']({ name: 'test' });
   await daemon.stop();
